@@ -1,0 +1,347 @@
+Roommate Sanctuary VR — Migration & Common Fixes Log (fixes.txt)
+================================================================
+
+Source Repositories:
+- Latest imported build: https://github.com/OMGkenny00/Haven-Update-2
+- Previous update:       https://github.com/OMGkenny00/Harem-update
+- Base game:             https://github.com/OMGkenny00/VR-Harem
+
+Use this checklist whenever copying the project into a fresh Gemini / AI Studio instance.
+
+----------------------------------------------------------------
+1. Package Manager & Missing Dependencies (npm vs bun)
+----------------------------------------------------------------
+Problem:
+- The GitHub repo includes `bun.lock` and uses extra 3D/physics/compression
+  packages (`three`, `@types/three`, `@pixiv/three-vrm`, `cannon-es`, `pako`,
+  `@types/pako`) that are NOT in the default AI Studio template `package.json`.
+- Copying `src/` without installing those packages causes TypeScript / Vite
+  module resolution errors, and keeping `bun.lock` conflicts with AI Studio's
+  npm runtime.
+
+Fix:
+- Remove `bun.lock` (AI Studio runs Node 22 + npm only).
+- Install the missing packages via npm:
+  `three@^0.187.0`, `@types/three@^0.187.0`, `@pixiv/three-vrm@^3.6.1`,
+  `cannon-es@^0.20.0`, `pako@^3.0.3`, `@types/pako@^2.0.4`.
+
+----------------------------------------------------------------
+2. Vite HMR-Disabled Dependency Splitting / 504 Errors in Preview
+----------------------------------------------------------------
+Problem:
+- AI Studio sets `DISABLE_HMR=true` in the dev environment.
+- `vite.config.ts` only pre-bundled `react`, `react-dom`, `react-dom/client`,
+  and `lucide-react` in `optimizeDeps.include`.
+- Lazy discovery of `three`, `@pixiv/three-vrm`, `cannon-es`, and `pako` at
+  runtime with HMR disabled can trigger Vite `504 (Outdated Optimize Dep)`
+  errors or split `THREE` across mismatched `.vite/deps` hashes.
+
+Fix (in `vite.config.ts`):
+- Add `'three'`, `'@pixiv/three-vrm'`, `'cannon-es'`, and `'pako'` to
+  `optimizeDeps.include`.
+- Add `'three'` to `resolve.dedupe` alongside `'react'` and `'react-dom'`.
+- Keep `server: { host: '0.0.0.0', port: 3000, allowedHosts: true as const }`
+  so the AI Studio preview proxy can reach the dev server.
+- Restart the dev server after installing packages or changing `vite.config.ts`.
+
+----------------------------------------------------------------
+3. WebXR Preview Window Blocked / Error Loop on Desktop & Iframes
+----------------------------------------------------------------
+Problem:
+- In `src/components/SanctuaryViewport.tsx`, `startVrSession()` called
+  `await navigator.xr.isSessionSupported(sessionType)` without a `try/catch`.
+  Inside the AI Studio preview iframe, Permissions-Policy can throw a
+  `SecurityError`, making it return `'failed'` instead of `'unsupported'`.
+- In `src/App.tsx`, clicking "Start" in a desktop browser or AI Studio preview
+  window failed back to the Start Menu with an error box because WebXR is not
+  available, and there was no dedicated "Preview in Window" button on the
+  Start screen.
+
+Fix:
+- Wrapped `navigator.xr.isSessionSupported(sessionType)` in `try/catch` in
+  `SanctuaryViewport.tsx` so iframe `SecurityError` cleanly returns
+  `'unsupported'`.
+- Added a "Preview in Window (Desktop / Mouse)" button on the Start screen in
+  `App.tsx`.
+- When clicking "Start" on a device/browser with no WebXR support
+  (`!xrStatus.vrSupported && !xrStatus.arSupported`), automatically launch
+  `desktop_sim` preview mode after `prepareForStart()` finishes instead of
+  failing back to the Start Menu.
+
+----------------------------------------------------------------
+4. Blank Background Behind Start Menu & Zero-Size Canvas Guard
+----------------------------------------------------------------
+Problem:
+- `SanctuaryViewport.tsx` skips the animation loop while `xrMode === 'none'`
+  to save GPU during loading, so `renderer.render(scene, camera)` was never
+  called on initial mount—leaving a solid dark screen behind the Start Menu in
+  the preview window.
+- Initial iframe mount or resize can briefly report `0` `clientWidth` or
+  `clientHeight`, causing WebGL aspect `NaN` or 0x0 framebuffer warnings.
+
+Fix:
+- Render a single static frame of the 3D room on mount, on room/theme change,
+  on resize, and on exiting `desktop_sim` while `xrMode === 'none'` (without
+  running an idle 60fps loop), and soften the Start overlay backdrop
+  (`bg-[#090b12]/65 backdrop-blur-sm`) so the 3D Sanctuary is visible right away.
+- Clamp `container.clientWidth` and `container.clientHeight` with `Math.max(1, ...)`
+  in renderer initialization, camera creation, and `onResize`.
+
+----------------------------------------------------------------
+5. Metadata & HTML Entry Sync
+----------------------------------------------------------------
+Problem:
+- When starting a fresh AI Studio project, `metadata.json` and `index.html`
+  default to placeholder titles/permissions.
+
+Fix:
+- Ensure `metadata.json` has `"name": "Roommate Sanctuary VR"`, description, and
+  `"requestFramePermissions": ["camera"]`.
+- Keep `<title>`, `<meta name="description">`, `og:title`, `og:description`,
+  and Google Fonts links in `index.html` synced with `metadata.json`.
+
+----------------------------------------------------------------
+6. Upstream Regressions Already Resolved in Haven-Update-2
+----------------------------------------------------------------
+(Preserved from `Haven-Update-2` over `VR-Harem` / `Harem-update`)
+- Spawn safety: Character instance is only pushed to `eng.instances` after
+  async stereo shader compilation finishes; partial spawns are cleaned up on
+  error (`SanctuaryViewport.tsx`).
+- Frame safety: `renderFrame` wraps `updatePartHighlights`, `physics.step`,
+  and `renderer.render` in `try/catch` so a single-frame error doesn't kill the
+  XR/preview loop.
+- Soft-body skinning safety: `softBodyPhysics.ts` validates `skeleton`,
+  `boneInverses`, and `skinIndex`/`skinWeight` bounds before reading vertex
+  positions and clamps non-finite coordinates.
+- UnityPackage & ragdoll constraints: Preserved joint limits, PhysBone specs,
+  transform constraints, and addon-vs-base sorting during `.unitypackage`
+  import and model merging (`modelStorage.ts`, `physicsRagdoll.ts`).
+
+----------------------------------------------------------------
+7. UnityPackage Overlap, Sleep Ragdoll, Reactive Cloth & Free MoveRing
+----------------------------------------------------------------
+Problems:
+- UnityPackage extraction expanded all prefabs/scenes together and merged
+  extra FBX variants (Quest/optimized/duplicate bodies) onto the primary rig,
+  causing duplicate/overlapping character meshes.
+- Sleep mode injected random collapse jitter, kept bodies awake against tight
+  0.004 rad joint-limit deadbands with hard position teleports (`slop=0.72`),
+  making limbs twitch/explode sporadically.
+- Cloth and hair constantly rippled when stationary due to baseline shader
+  wind (`uWindAmp = 0.65`, `(1.0 + uClothRippleAmp)`) and constant `breezeX/Z`
+  bone forces.
+- Move Ring stayed locked to `groundY` surfaces and sleep-mode grabs still
+  suffered gravity pull during `world.step()`.
+- Thrust direction in poses used hardcoded world-vertical offsets instead of
+  following torso pitch/pose orientation cleanly.
+
+Fixes:
+- `src/engine/modelStorage.ts`: Pick a single primary desktop prefab/scene root,
+  filter variant/backup FBXs when a valid descriptor prefab resolves the model,
+  and deduplicate overlapping spatial/anatomical meshes during merging.
+- `src/engine/softBodyPhysics.ts` & `src/engine/physicsRagdoll.ts`:
+  - Enable Cannon `allowSleep`, higher solver iterations (`24`), higher joint
+    damping (`0.34`/`0.72`), calm collapse velocities, larger joint-limit
+    deadband (`0.045`), and gentle `0.28` slop so sleep mode settles smoothly.
+  - Zero ambient cloth/hair ripple and breeze when stationary; trigger cloth
+    and hair simulation strictly from bone/body movement, surface contact, and
+    grabbing-hand proximity; soften & boost breast/glute spring responsiveness.
+  - Compute pose-aligned thrust from actual torso orientation (`spine` + `chest`),
+    refine all 6 poses, and let `moveRing` float underneath lifted characters
+    with anti-gravity during sleep-mode `moveRing` grabs for free 3D movement.
+
+----------------------------------------------------------------
+8. True Sleep Mode, Free MoveRing, Fluid Hair, Model-Accurate Boobs,
+   Controller Push Physics & Surface Collision Pushout
+----------------------------------------------------------------
+Problems:
+- Sleep mode still drifted/twitched because `chestNode` added a sine breathing
+  impulse, `enforceRagdollJointLimits` teleported `bodyB.position` upward every
+  step, and bodies never transitioned cleanly to `b.sleep()` once resting.
+- Guardian `roomScalePolygon` trapped `moveRing` inside a small box/playspace
+  region instead of letting characters move freely around the room.
+- AR `syncXrRoomColliders` discarded planes/meshes larger than `2.15m` (skipping
+  beds/couches) and used thin `0.06m` slabs, letting characters sink or pass
+  through furniture; kinematic Pose mode also ignored surface/wall/object push.
+- Breast soft-body masks used fixed geometry offsets regardless of actual model
+  bust size, and hair springs were too stiff (`46` stiffness / `4.4` damping).
+- Controllers had no non-grabbing push interaction against posed or sleeping
+  bodies.
+
+Fixes:
+- `src/engine/physicsRagdoll.ts`:
+  - Removed Guardian polygon horizontal trapping so `moveRing` moves freely in
+    Passthrough AR (`-18..18m`) and anywhere inside virtual room bounds.
+  - Raised XR plane/mesh collider acceptance (`<= 2.8m` half-extent, `0.14m`
+    thickness + `+0.02m` top pad) and built OBB (`EnvBoxCollider`) top-face &
+    pushout queries with `+0.024m` surface clearance padding.
+  - Zeroed sleep breathing twitch, removed `bodyB.position.set` anti-gravity
+    snap in `enforceRagdollJointLimits`, and calmly settle/sleep resting limbs
+    once gravity lands them on floor/bed surfaces.
+  - Added `HandPushProbe` push & brush physics: awake pose mode deflects limb,
+    torso, head, and pelvis capsules away from controllers, walls/furniture, and
+    other characters and rubberbands back (`k=92`, `c=10.4`); sleep mode wakes
+    and imparts velocity impulses so pushed bodies fall naturally under gravity.
+  - Added neck, clavicle, wrist, and ankle articulation plus `lie_back` arm &
+    `recline` leg asymmetry across all 6 poses.
+- `src/engine/softBodyPhysics.ts`:
+  - Dynamically scan each loaded model's anterior chest geometry & breast bones
+    (`__boobScale`) to calibrate breast masks, gravity sag, and spring weight.
+  - Lowered hair stiffness (`26` bone / `34` shader) and damping for silkier,
+    higher-inertia strand motion (remaining `0` when stationary) and reacted to
+    direct controller brushing (`handBoobPushL/R`, `handButtPush`, `handHairPush`).
+- `src/components/SanctuaryViewport.tsx`:
+  - Track connected non-grabbing VR controllers (and `Alt`-cursor in desktop
+    preview) as `HandPushProbe`s passed to `physics.step(...)`.
+
+----------------------------------------------------------------
+9. Room Containment, True Calm Sleep, Spaghetti Limb Fix, Opaque Skin
+   Shaders & VRChat Toggle Categorization
+----------------------------------------------------------------
+Problems:
+- Characters could spawn or be dragged/pushed outside virtual rooms or outside
+  MR room boundaries (`passthrough` clamped to `-18..18m`, right/front virtual
+  walls were unrendered, and `moveRing` drags bypassed wall pushout).
+- Sleep mode still drifted/squirmed because VRM `humanoid.autoUpdateHumanBones`
+  was left `true` (overwriting physics transforms inside `vrm.update`),
+  `enforceRagdollJointLimits` woke resting limbs, `clothBones` oscillated above
+  `0.03` speed, and `stepSoftBodyPhysics` kept pumping vertex floor-flare and
+  gravity-sag waves on calm bodies.
+- Imported outfits with prefixed limb bones (e.g., `Hoodie_UpperArm_L`,
+  `Dress_Thigh_R`, `ArmTwist_L`) matched clothing/hair regexes and got vertex/
+  spring physics applied, turning arms and legs into "spaghetti".
+- FBX `TransparencyFactor` and RGBA PNG skin textures without explicit Unity
+  alpha overrides stayed `transparent: true` (making skin/elf ears translucent),
+  and `.001` / `(Instance)` material suffixes missed `matBindings` lookups.
+- VRChat 3.0 `Int` presets (`Param==val`), `ConditionMode === 2` Bool toggles,
+  nested submenu paths, and Modular Avatar (`PortableControl`) toggles lacked
+  folder-aware & Japanese Booth categorization.
+
+Fixes:
+- `src/engine/roomBuilder.ts`, `src/engine/physicsRagdoll.ts`,
+  `src/components/SanctuaryViewport.tsx`:
+  - Enclosed `loft`, `tatami`, and `terrace` on all 4 sides with inward-facing
+    walls/railings (`THREE.FrontSide`) aligned to Cannon physics colliders,
+    moved desktop view center away from table edges, and clamped both VR
+    locomotion and character `moveRing`/limb drags strictly inside virtual room
+    bounds or real MR Roomscale/wall-face bounds (while leaving Stationary
+    Guardian fallback safe).
+- `src/engine/softBodyPhysics.ts` & `src/engine/physicsRagdoll.ts`:
+  - Disabled VRM `humanoid.autoUpdateHumanBones`, skipped VRM spring-bone
+    updates during calm sleep, raised sleep settling & `b.sleep()` thresholds,
+    and silenced stationary wind/ripple/floor-flare shader waves (`isSleeping`).
+  - Added `isForbiddenStructuralOrLimbBone()` across bone discovery, spring
+    extraction, and skin vertex weight baking (`limbWeight >= 0.48`), keeping
+    structural/limb/twist bones strictly rigid across `.fbx`, `.vrm`, and
+    `.unitypackage` models.
+- `src/engine/modelStorage.ts`:
+  - Expanded Unity material shader parsing (`Poiyomi`, `lilToon`, `UTS2`,
+    `Standard`), normalized `(Instance)`/`.001` material names, and forced
+    VRM `MToon` skin and non-glass/non-cutout opaque materials to
+    `transparent = false, depthWrite = true, opacity = 1, alphaMap = null`.
+  - Upgraded VRChat 3.0 controller, VRCExpressionsMenu (`folderHint` +
+    `Int` preset matching), and Modular Avatar extraction plus EN/JP Booth
+    toggle categorization.
+
+----------------------------------------------------------------
+10. Merged Updates 1–3 & Off-Center Prefab Room Containment Fix
+----------------------------------------------------------------
+Problems:
+- Imported FBX/UnityPackage prefabs with hidden backdrop/stage meshes,
+  utility colliders, off-center unskinned geometry, or elevated roots could
+  skew `initBox` before `hiddenSet` ran, trigger the `2.5m` `getLocalAvatarPos`
+  fallback corruption, or fail `Math.min(0, minAvatarY)` height grounding—
+  spawning the rendered avatar outside the room walls/ceiling while `moveRing`
+  sat inside the room.
+- `clampToRoomScale` only enforced a `0.35m` wall margin (allowing limbs to
+  spawn clipping walls) and used a wide `±3.6m` fallback in Passthrough AR when
+  walls weren't scanned yet; `findSafeSpawnInFrontOfUser` did not clamp
+  headset origins inside virtual rooms or push spawns out of wall/furniture
+  OBBs before resolving floor height.
+- `extractMappedBones` preferred VRM normalized bone nodes even though
+  `autoUpdateHumanBones = false` stops normalized-to-raw bone syncing.
+
+Fixes:
+- Merged all cumulative changes across `Harem-update`, `Haven-Update-2`, and
+  `Harem-update-3` (`softBodyPhysics.ts`, enclosed rooms, pre-start loading
+  and preview window, 6 poses, thrusting, `moveRing`, head-follow gaze,
+  cel-shading, VRChat 3.0 toggle/slider categorization, calm sleep settling,
+  opaque skin shader hardening, and spaghetti-limb prevention).
+- `src/engine/modelStorage.ts`: Exclude utility/collider meshes in
+  `normalizePrimaryFbxScale`, select structural hips bones (excluding
+  twist/helper/skirt bones), and center/ground `innerRoot` AFTER `hiddenSet`
+  prefab visibility is applied with a post-center visible-mesh verification
+  pass so backdrops or unskinned offsets never push avatars off-center.
+- `src/engine/physicsRagdoll.ts`:
+  - Tighten `clampToRoomScale` interior wall margins (`0.78m` in virtual
+    rooms, `±1.45m` unmapped Passthrough fallback), clamp ray origin and push
+    spawns clear of wall/obstacle OBBs in `findSafeSpawnInFrontOfUser`, fix
+    `getLocalAvatarPos` (`< 50m`) and `safeOffsetY = Math.max(0.18, spawnPos.y) - minAvatarY`,
+    and run a post-spawn visible-mesh `Box3` containment check in
+    `spawnCharacter`.
+  - Prefer VRM raw bone nodes in `extractMappedBones` (`autoUpdateHumanBones =
+    false`) and restore rest bone poses when returning pooled avatars in
+    `removeCharacter`.
+
+----------------------------------------------------------------
+11. Quest 3 AR Room-Mesh Box Trap, Wall-Face OBB Push & XR CameraRig Fix
+----------------------------------------------------------------
+Problems:
+- Quest 3 `detectedMeshes` emits semantic labels with spaces (`"global mesh"`,
+  `"other"`), which bypassed the underscore-only room filter in
+  `syncXrRoomColliders`, turning the entire tracked room shell into a giant
+  solid `CANNON.Box` from floor to ceiling. Spawns pushed out onto the
+  ceiling-height top of that box, leaving avatars floating near the upper wall.
+- Partial `< 4` scanned `wall_face` planes built incomplete `xrWallBounds` AABBs
+  that could clamp spawns outside real walls, and `computeEnvBoxPush` skipped
+  local-Y push on `isWall` boxes even though WebXR `wall_face` planes have
+  local `+Y` as their inward room normal.
+- `spawnModelInternal` called `xrCam.updateMatrixWorld(true)` outside the render
+  pass; because `cameraXR.parent === null`, Three.js overwrote `matrixWorld`
+  with `cameraXR.matrix`, discarding `cameraRig` thumbstick locomotion/rotation.
+
+Fixes:
+- `src/engine/physicsRagdoll.ts`:
+  - Match `/global[\s_-]?mesh|room|wall|floor|ceiling|door|window|other/` in
+    `detectedMeshes`, check world-space oriented `worldTopY <= 1.35`, tighten
+    unlabeled mesh bounds, and delete stale tracked entries when a mesh/plane
+    stops qualifying.
+  - Require `wallCount >= 4` with valid span (`>= 1.8m`) before enabling
+    `xrWallBounds`, push `wall_face` OBBs inward along local `+Y`, ignore ceiling
+    floor ray hits (`> 1.2m`), back off close walls (`wallHit.distance < 0.56`),
+    and cap upward `visBox` grounding shifts.
+- `src/components/SanctuaryViewport.tsx` & `src/engine/modelStorage.ts`:
+  - Compute spawn world pose from `eng.cameraRig.matrixWorld * xrCam.matrix`
+    without mutating `xrCam.matrixWorld`.
+  - Measure merged multi-part FBX height with `computeCharacterMeshBox` so
+    utility meshes never skew `combinedSize.y`.
+
+----------------------------------------------------------------
+12. Ragdoll Calm Gravity Collapse & Anti-Spaz Physics Fix
+----------------------------------------------------------------
+Problems:
+- `enforceRagdollJointLimits` ran AFTER `this.world.step()` and directly rotated
+  `bodyA.quaternion` / `bodyB.quaternion` around each body's center of mass,
+  tearing `PointToPointConstraint` joint pivots apart and causing `1e7` Spook
+  constraints to fire explosive recovery impulses every frame.
+- `PART_COLLISION_MASK` allowed overlapping same-body capsules (`leftThigh` vs
+  `rightThigh`, `torso` vs forearms/thighs, `pelvis` vs upper arms, `leftShin`
+  vs `rightShin`) with stiff `ragdollMat` contact stiffness (`4e6`), launching
+  collapsed limbs outward against joint constraints in a perpetual vibration.
+- Post-step `minPartY = Math.max(0.04, partSurfY + 0.016)` lifted resting
+  forearms (`r=0.038`) off the `y=0` floor every frame and `getSurfaceHeightUnder`
+  used a `y + 0.22` tabletop margin that teleported limbs hanging near
+  furniture edges up onto table/bed tops.
+
+Fixes:
+- `src/engine/physicsRagdoll.ts`:
+  - Excluded hip/shoulder/torso-adjacent same-body pairs in `PART_COLLISION_MASK`,
+    slimmed ragdoll capsule radii, softened `ragdollMat` contact parameters and
+    `PointToPointConstraint` Spook stiffness/maxForce, and increased damping.
+  - Moved `enforceRagdollJointLimits` BEFORE `world.step()` and replaced direct
+    quaternion teleportation with velocity-level angular stop/spring damping so
+    pivots stay locked; ensured joint limits always bracket rest angle `0`.
+  - Replaced per-part `getSurfaceHeightUnder` upward teleports with a clean
+    `y=0` floor safety net, tightened `getSurfaceHeightUnder` OBB margins,
+    updated descendant bone matrices in `driveBone`, and settled all parts to
+    `b.sleep()` calmly together once grounded.

@@ -35,11 +35,20 @@ export interface VrPanelCallbacks {
   onResetAllToggles: (instanceId: string) => void;
   onSetMode: (instanceId: string, mode: CharacterPhysicsMode) => void;
   onAdjustScale: (instanceId: string, delta: number) => void;
+  onRotateCharacter: (
+    instanceId: string,
+    yawDelta: number,
+    pitchDelta: number,
+    rollDelta: number
+  ) => void;
+  onToggleThrust: (instanceId: string) => void;
+  onAdjustThrustSpeed: (instanceId: string, delta: number) => void;
   onDropAboveFloor: (instanceId: string) => void;
-  onToggleGravity: () => void;
   onToggleGrabBehavior: () => void;
+  onToggleGrabReach: () => void;
   onUnpinInstance: (instanceId: string) => void;
   onResetPose: (instanceId: string) => void;
+  onToggleLookAtPlayer: (instanceId: string) => void;
   onToggleCelShaded: () => void;
   onSetRoomTheme: (theme: RoomTheme) => void;
   onExitVr: () => void;
@@ -699,65 +708,171 @@ export function createVrLeftHandMenu(
         ctx.fillStyle = '#94a3b8';
         ctx.font = '600 24px "Plus Jakarta Sans", sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillText('Spawn a model to control Ragdoll & Physics', 512, 390);
+        ctx.fillText('Spawn a model to control Ragdoll & Physics', 512, 330);
       } else {
         ctx.fillStyle = '#cbd5e1';
-        ctx.font = '600 20px "Plus Jakarta Sans", sans-serif';
+        ctx.font = '600 18px "Plus Jakarta Sans", sans-serif';
         ctx.textAlign = 'left';
-        ctx.fillText('State (Spawns in Sleep Ragdoll Mode)', 28, contentTop + 20);
+        ctx.fillText('Pose & Physics State (Spawns in Sleep Ragdoll Mode)', 28, contentTop + 10);
 
-        const modes: { id: CharacterPhysicsMode; label: string }[] = [
+        const row1Modes: { id: CharacterPhysicsMode; label: string }[] = [
           { id: 'sleep', label: 'Sleep (Ragdoll)' },
           { id: 'stand', label: 'Stand Up' },
           { id: 'sit', label: 'Sit Pose' },
+          { id: 'kneel', label: 'Kneel' },
         ];
-        modes.forEach((m, i) => {
+        row1Modes.forEach((m, i) => {
           drawBtn(
             `mode-${m.id}`,
-            28 + i * 326,
-            contentTop + 48,
-            312,
-            66,
+            28 + i * 245,
+            224,
+            233,
+            40,
             m.label,
             selected.mode === m.id,
             '#f43f5e',
             () => callbacks.onSetMode(selected.instanceId, m.id),
-            21
+            17
+          );
+        });
+
+        const row2Modes: { id: CharacterPhysicsMode; label: string }[] = [
+          { id: 'all_fours', label: 'All Fours' },
+          { id: 'recline', label: 'Recline' },
+          { id: 'lie_back', label: 'Lie Back' },
+        ];
+        row2Modes.forEach((m, i) => {
+          drawBtn(
+            `mode-${m.id}`,
+            28 + i * 328,
+            270,
+            312,
+            40,
+            m.label,
+            selected.mode === m.id,
+            '#f43f5e',
+            () => callbacks.onSetMode(selected.instanceId, m.id),
+            17
+          );
+        });
+
+        const rotBtns: {
+          id: string;
+          label: string;
+          yaw: number;
+          pitch: number;
+          roll: number;
+        }[] = [
+          { id: 'rot-yaw-l', label: 'Turn ⟲', yaw: 0.5236, pitch: 0, roll: 0 },
+          { id: 'rot-yaw-r', label: 'Turn ⟳', yaw: -0.5236, pitch: 0, roll: 0 },
+          { id: 'rot-pitch-f', label: 'Tilt ↥', yaw: 0, pitch: 0.2618, roll: 0 },
+          { id: 'rot-pitch-b', label: 'Tilt ↧', yaw: 0, pitch: -0.2618, roll: 0 },
+          { id: 'rot-roll-l', label: 'Roll ⟲', yaw: 0, pitch: 0, roll: 0.2618 },
+          { id: 'rot-roll-r', label: 'Roll ⟳', yaw: 0, pitch: 0, roll: -0.2618 },
+        ];
+        rotBtns.forEach((rb, i) => {
+          drawBtn(
+            rb.id,
+            28 + i * 163,
+            318,
+            153,
+            42,
+            rb.label,
+            false,
+            '#334155',
+            () => callbacks.onRotateCharacter(selected.instanceId, rb.yaw, rb.pitch, rb.roll),
+            16
           );
         });
 
         drawBtn(
-          'scale-down',
+          'thrust-toggle',
           28,
-          contentTop + 132,
-          200,
-          62,
+          368,
+          196,
+          44,
+          selected.thrustEnabled ? 'Thrust: ON' : 'Thrust: OFF',
+          selected.thrustEnabled,
+          '#f43f5e',
+          () => callbacks.onToggleThrust(selected.instanceId),
+          17
+        );
+        drawBtn(
+          'thrust-spd-down',
+          232,
+          368,
+          78,
+          44,
+          'Spd -',
+          false,
+          '#475569',
+          () => callbacks.onAdjustThrustSpeed(selected.instanceId, -0.25),
+          16
+        );
+        ctx.fillStyle = '#ffffff';
+        ctx.font = '700 18px "JetBrains Mono", monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(`${selected.thrustSpeed.toFixed(2)}x`, 348, 390);
+        drawBtn(
+          'thrust-spd-up',
+          388,
+          368,
+          78,
+          44,
+          'Spd +',
+          false,
+          '#475569',
+          () => callbacks.onAdjustThrustSpeed(selected.instanceId, 0.25),
+          16
+        );
+
+        drawBtn(
+          'scale-down',
+          482,
+          368,
+          104,
+          44,
           'Scale -',
           false,
           '#475569',
-          () => callbacks.onAdjustScale(selected.instanceId, -0.15)
+          () => callbacks.onAdjustScale(selected.instanceId, -0.15),
+          17
         );
         ctx.fillStyle = '#ffffff';
-        ctx.font = '700 26px "JetBrains Mono", monospace';
+        ctx.font = '700 18px "JetBrains Mono", monospace';
         ctx.textAlign = 'center';
-        ctx.fillText(`${selected.scale.toFixed(2)}x`, 338, contentTop + 163);
+        ctx.fillText(`${selected.scale.toFixed(2)}x`, 624, 390);
         drawBtn(
           'scale-up',
-          448,
-          contentTop + 132,
-          200,
-          62,
+          664,
+          368,
+          104,
+          44,
           'Scale +',
           false,
           '#475569',
-          () => callbacks.onAdjustScale(selected.instanceId, 0.15)
+          () => callbacks.onAdjustScale(selected.instanceId, 0.15),
+          17
         );
         drawBtn(
+          'reset-pose-btn',
+          784,
+          368,
+          212,
+          44,
+          selected.mode === 'sleep' ? 'Reset Upright' : 'Reset Pose',
+          false,
+          '#6366f1',
+          () => callbacks.onResetPose(selected.instanceId),
+          17
+        );
+
+        drawBtn(
           'drop-btn',
-          676,
-          contentTop + 132,
-          320,
-          62,
+          28,
+          420,
+          314,
+          44,
           selected.pinnedCount > 0
             ? `Unpin & Drop (${selected.pinnedCount})`
             : 'Drop Inside Room Scale',
@@ -769,60 +884,62 @@ export function createVrLeftHandMenu(
             } else {
               callbacks.onDropAboveFloor(selected.instanceId);
             }
-          }
+          },
+          17
         );
-
         drawBtn(
-          'reset-pose-btn',
-          28,
-          contentTop + 212,
-          460,
-          56,
-          selected.mode === 'sleep' ? 'Reset Upright' : 'Reset Pose & Rotation',
-          false,
-          '#6366f1',
-          () => callbacks.onResetPose(selected.instanceId),
-          19
+          'look-at-player-btn',
+          354,
+          420,
+          314,
+          44,
+          selected.lookAtPlayer ? 'Head Follow: ON' : 'Head Follow: OFF',
+          selected.lookAtPlayer,
+          '#10b981',
+          () => callbacks.onToggleLookAtPlayer(selected.instanceId),
+          17
         );
         drawBtn(
           'cel-shade-phys-btn',
-          508,
-          contentTop + 212,
-          488,
-          56,
-          room.celShaded ? 'Texture: Cel-Shaded (Anime)' : 'Texture: Original Shading',
+          680,
+          420,
+          316,
+          44,
+          room.celShaded ? 'Texture: Cel-Shaded' : 'Texture: Original',
           room.celShaded,
           '#ec4899',
           callbacks.onToggleCelShaded,
-          19
+          17
         );
       }
 
       drawBtn(
-        'grav-toggle',
-        28,
-        526,
-        460,
-        62,
-        room.gravityEnabled ? 'Gravity: ON (-9.81 m/s²)' : 'Gravity: ZERO-G',
-        room.gravityEnabled,
-        '#10b981',
-        callbacks.onToggleGravity,
-        20
-      );
-      drawBtn(
         'grab-behavior-toggle',
-        508,
-        526,
-        488,
-        62,
+        28,
+        476,
+        968,
+        46,
         room.grabBehavior === 'pin'
           ? 'Grab Mode: Stay Where Left (Pin)'
           : 'Grab Mode: Body Has Physics',
         room.grabBehavior === 'pin',
         '#8b5cf6',
         callbacks.onToggleGrabBehavior,
-        20
+        19
+      );
+      drawBtn(
+        'grab-reach-toggle',
+        28,
+        530,
+        968,
+        46,
+        room.grabReach === 'close'
+          ? 'Grab Reach: Close Touch Only'
+          : 'Grab Reach: Far (Ray) + Close',
+        room.grabReach === 'close',
+        '#0ea5e9',
+        callbacks.onToggleGrabReach,
+        19
       );
     } else if (currentTab === 'room') {
       ctx.fillStyle = '#cbd5e1';
@@ -861,34 +978,22 @@ export function createVrLeftHandMenu(
         'cel-shade-room-btn',
         28,
         contentTop + 236,
-        474,
+        964,
         68,
         room.celShaded ? 'Texture: Cel-Shaded (Anime)' : 'Texture: Original Shading',
         room.celShaded,
         '#ec4899',
         callbacks.onToggleCelShaded,
-        20
-      );
-      drawBtn(
-        'grav-room-btn',
-        518,
-        contentTop + 236,
-        474,
-        68,
-        room.gravityEnabled ? 'Gravity: ON (-9.81 m/s²)' : 'Gravity: ZERO-G',
-        room.gravityEnabled,
-        '#10b981',
-        callbacks.onToggleGravity,
-        20
+        21
       );
     }
 
     ctx.fillStyle = '#94a3b8';
-    ctx.font = '500 18px "Plus Jakarta Sans", sans-serif';
+    ctx.font = '500 17px "Plus Jakarta Sans", sans-serif';
     ctx.textAlign = 'right';
     ctx.fillText(
       currentTab === 'physics'
-        ? 'Grab limbs in Stand/Sit to pose · Twist wrist or Right-drag to rotate 3D'
+        ? 'Grip grabs body or floor circle · Trigger clicks menu · Right stick moves & turns'
         : 'Press Left Menu / X / Y button to dismiss or reopen',
       996,
       648

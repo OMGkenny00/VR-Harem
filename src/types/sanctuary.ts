@@ -2,7 +2,14 @@ export type RoomTheme = 'loft' | 'tatami' | 'terrace' | 'passthrough';
 
 export type LightingPreset = 'sunset' | 'night' | 'morning' | 'lofi';
 
-export type CharacterPhysicsMode = 'sleep' | 'stand' | 'sit';
+export type CharacterPhysicsMode =
+  | 'sleep'
+  | 'stand'
+  | 'sit'
+  | 'kneel'
+  | 'all_fours'
+  | 'recline'
+  | 'lie_back';
 
 export type ImportedModelFormat = 'vrm' | 'glb' | 'fbx';
 
@@ -39,6 +46,58 @@ export interface VrcExtractedControl {
   targets: VrcActionTarget[];
 }
 
+export interface UnityJointConstraintSpec {
+  targetBone: string;
+  connectedBone?: string;
+  kind: 'character' | 'configurable' | 'hinge';
+  twistMinDeg?: number;
+  twistMaxDeg?: number;
+  swing1Deg?: number;
+  swing2Deg?: number;
+  hingeMinDeg?: number;
+  hingeMaxDeg?: number;
+  angularXFree?: boolean;
+  angularYFree?: boolean;
+  angularZFree?: boolean;
+}
+
+export interface UnityPhysBoneConstraintSpec {
+  rootBone: string;
+  limitType?: number;
+  maxAngleXDeg?: number;
+  maxAngleZDeg?: number;
+  limitRotationDeg?: [number, number, number];
+  pull?: number;
+  spring?: number;
+  stiffness?: number;
+  gravity?: number;
+  immobile?: number;
+  radius?: number;
+  ignoreBones?: string[];
+}
+
+export interface UnityTransformConstraintSource {
+  sourceBone: string;
+  weight: number;
+}
+
+export interface UnityTransformConstraintSpec {
+  targetBone: string;
+  kind: 'rotation' | 'position' | 'parent' | 'aim' | 'lookAt' | 'scale';
+  weight: number;
+  sources: UnityTransformConstraintSource[];
+  affectRotation?: [boolean, boolean, boolean];
+  affectTranslation?: [boolean, boolean, boolean];
+  aimVector?: [number, number, number];
+  upVector?: [number, number, number];
+}
+
+export interface UnityPackageConstraints {
+  joints?: UnityJointConstraintSpec[];
+  physBones?: UnityPhysBoneConstraintSpec[];
+  transforms?: UnityTransformConstraintSpec[];
+}
+
 export interface ImportedModelRecord {
   id: string;
   name: string;
@@ -52,6 +111,7 @@ export interface ImportedModelRecord {
   prefabHiddenMeshes?: string[];
   prefabActiveMeshes?: string[];
   physBoneNames?: string[];
+  unityConstraints?: UnityPackageConstraints;
   addedAt: number;
 }
 
@@ -77,6 +137,8 @@ export type ToggleCategory =
 
 export type GrabBehavior = 'physics' | 'pin';
 
+export type GrabReach = 'far' | 'close';
+
 export interface ModelToggleItem {
   id: string;
   kind: ModelToggleKind;
@@ -96,14 +158,17 @@ export interface SpawnedCharacterInfo {
   mode: CharacterPhysicsMode;
   scale: number;
   pinnedCount: number;
+  lookAtPlayer: boolean;
+  thrustEnabled: boolean;
+  thrustSpeed: number;
   toggles: ModelToggleItem[];
 }
 
 export interface RoomState {
   theme: RoomTheme;
   lighting: LightingPreset;
-  gravityEnabled: boolean;
   grabBehavior: GrabBehavior;
+  grabReach: GrabReach;
   celShaded: boolean;
 }
 
@@ -117,7 +182,7 @@ export interface XrSupportStatus {
 export const INITIAL_ROOM_STATE: RoomState = {
   theme: 'loft',
   lighting: 'sunset',
-  gravityEnabled: true,
   grabBehavior: 'physics',
+  grabReach: 'far',
   celShaded: false,
 };

@@ -170,11 +170,13 @@ function buildCozyLoft(
   const grp = new THREE.Group();
 
   const woodTex = createHardwoodTexture(maxAnisotropy);
+  // Exact room interior span: x in [-3.35, 3.35] (6.7m), z in [-2.55, 2.90] (5.45m)
   const floor = new THREE.Mesh(
-    new THREE.PlaneGeometry(8.5, 8.5),
+    new THREE.PlaneGeometry(6.7, 5.45),
     new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.62, metalness: 0.05 })
   );
   floor.rotation.x = -Math.PI / 2;
+  floor.position.set(0, 0, 0.175);
   floor.receiveShadow = true;
   grp.add(floor);
 
@@ -187,15 +189,52 @@ function buildCozyLoft(
   grp.add(rug);
 
   const wallMat = new THREE.MeshStandardMaterial({ color: '#2b2f42', roughness: 0.88 });
-  const backWall = new THREE.Mesh(new THREE.BoxGeometry(8.5, 3.6, 0.14), wallMat);
+  const frontCullWallMat = new THREE.MeshStandardMaterial({
+    color: '#25293b',
+    roughness: 0.9,
+    side: THREE.FrontSide,
+  });
+  const trimMat = new THREE.MeshStandardMaterial({
+    color: '#181a24',
+    roughness: 0.5,
+    side: THREE.FrontSide,
+  });
+
+  const backWall = new THREE.Mesh(new THREE.BoxGeometry(6.84, 3.6, 0.14), wallMat);
   backWall.position.set(0, 1.8, -2.55);
   backWall.receiveShadow = true;
   grp.add(backWall);
 
-  const leftWall = new THREE.Mesh(new THREE.BoxGeometry(0.14, 3.6, 8.5), wallMat);
-  leftWall.position.set(-3.4, 1.8, 1.6);
+  const leftWall = new THREE.Mesh(new THREE.BoxGeometry(0.14, 3.6, 5.59), wallMat);
+  leftWall.position.set(-3.35, 1.8, 0.175);
   leftWall.receiveShadow = true;
   grp.add(leftWall);
+
+  // Inward-facing right & front walls (visible from inside VR/room, one-way culled from outside for desktop orbit)
+  const rightWall = new THREE.Mesh(new THREE.PlaneGeometry(5.45, 3.6), frontCullWallMat);
+  rightWall.position.set(3.28, 1.8, 0.175);
+  rightWall.rotation.y = -Math.PI / 2;
+  rightWall.receiveShadow = true;
+  grp.add(rightWall);
+
+  const frontWall = new THREE.Mesh(new THREE.PlaneGeometry(6.7, 3.6), frontCullWallMat);
+  frontWall.position.set(0, 1.8, 2.83);
+  frontWall.rotation.y = Math.PI;
+  frontWall.receiveShadow = true;
+  grp.add(frontWall);
+
+  // Subtle floor baseboards around all 4 room boundaries
+  const baseboardBack = new THREE.Mesh(new THREE.BoxGeometry(6.6, 0.09, 0.03), trimMat);
+  baseboardBack.position.set(0, 0.045, -2.47);
+  const baseboardLeft = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.09, 5.3), trimMat);
+  baseboardLeft.position.set(-3.27, 0.045, 0.175);
+  const baseboardRight = new THREE.Mesh(new THREE.PlaneGeometry(5.3, 0.09), trimMat);
+  baseboardRight.position.set(3.275, 0.045, 0.175);
+  baseboardRight.rotation.y = -Math.PI / 2;
+  const baseboardFront = new THREE.Mesh(new THREE.PlaneGeometry(6.6, 0.09), trimMat);
+  baseboardFront.position.set(0, 0.045, 2.825);
+  baseboardFront.rotation.y = Math.PI;
+  grp.add(baseboardBack, baseboardLeft, baseboardRight, baseboardFront);
 
   const windowFrameMat = new THREE.MeshStandardMaterial({ color: '#181a24', roughness: 0.4, metalness: 0.4 });
   const windowPane = new THREE.Mesh(
@@ -297,11 +336,13 @@ function buildTatamiSuite(maxAnisotropy: number): THREE.Group {
   const grp = new THREE.Group();
   const tatamiTex = createTatamiTexture(maxAnisotropy);
 
+  // Exact room interior span: x in [-2.95, 2.95] (5.9m), z in [-2.40, 2.80] (5.2m)
   const floor = new THREE.Mesh(
-    new THREE.PlaneGeometry(8.5, 8.5),
+    new THREE.PlaneGeometry(5.9, 5.2),
     new THREE.MeshStandardMaterial({ map: tatamiTex, roughness: 0.86 })
   );
   floor.rotation.x = -Math.PI / 2;
+  floor.position.set(0, 0, 0.2);
   floor.receiveShadow = true;
   grp.add(floor);
 
@@ -311,11 +352,40 @@ function buildTatamiSuite(maxAnisotropy: number): THREE.Group {
     emissiveIntensity: 0.15,
     roughness: 0.9,
   });
+  const shojiInwardMat = new THREE.MeshStandardMaterial({
+    color: '#f5e7bd',
+    emissive: '#fbbf24',
+    emissiveIntensity: 0.08,
+    roughness: 0.92,
+    side: THREE.FrontSide,
+  });
   const woodFrameMat = new THREE.MeshStandardMaterial({ color: '#452815', roughness: 0.6 });
 
-  const shojiBack = new THREE.Mesh(new THREE.BoxGeometry(6.4, 2.8, 0.08), shojiPaperMat);
+  const shojiBack = new THREE.Mesh(new THREE.BoxGeometry(6.0, 2.8, 0.08), shojiPaperMat);
   shojiBack.position.set(0, 1.4, -2.4);
   grp.add(shojiBack);
+
+  const shojiLeft = new THREE.Mesh(new THREE.BoxGeometry(0.08, 2.8, 5.28), shojiPaperMat);
+  shojiLeft.position.set(-2.95, 1.4, 0.2);
+  grp.add(shojiLeft);
+
+  // Inward-facing right & front shoji screens so room is enclosed inside VR while desktop orbit stays clear
+  const shojiRight = new THREE.Mesh(new THREE.PlaneGeometry(5.2, 2.8), shojiInwardMat);
+  shojiRight.position.set(2.89, 1.4, 0.2);
+  shojiRight.rotation.y = -Math.PI / 2;
+  grp.add(shojiRight);
+
+  const shojiFront = new THREE.Mesh(new THREE.PlaneGeometry(5.9, 2.8), shojiInwardMat);
+  shojiFront.position.set(0, 1.4, 2.74);
+  shojiFront.rotation.y = Math.PI;
+  grp.add(shojiFront);
+
+  // Subtle floor sill framing
+  const sillBack = new THREE.Mesh(new THREE.BoxGeometry(5.86, 0.07, 0.04), woodFrameMat);
+  sillBack.position.set(0, 0.035, -2.35);
+  const sillLeft = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.07, 5.1), woodFrameMat);
+  sillLeft.position.set(-2.9, 0.035, 0.2);
+  grp.add(sillBack, sillLeft);
 
   const kotatsuTop = new THREE.Mesh(new THREE.BoxGeometry(1.15, 0.05, 0.95), woodFrameMat);
   kotatsuTop.position.set(0, 0.355, -0.35);
@@ -344,11 +414,13 @@ function buildRooftopTerrace(maxAnisotropy: number): THREE.Group {
   const grp = new THREE.Group();
   const deckTex = createDeckTexture(maxAnisotropy);
 
+  // Exact terrace deck span: x in [-3.2, 3.2] (6.4m), z in [-2.52, 2.90] (5.42m)
   const deck = new THREE.Mesh(
-    new THREE.PlaneGeometry(9.5, 9.5),
+    new THREE.PlaneGeometry(6.4, 5.42),
     new THREE.MeshStandardMaterial({ map: deckTex, roughness: 0.72 })
   );
   deck.rotation.x = -Math.PI / 2;
+  deck.position.set(0, 0, 0.19);
   deck.receiveShadow = true;
   grp.add(deck);
 
@@ -360,11 +432,28 @@ function buildRooftopTerrace(maxAnisotropy: number): THREE.Group {
     roughness: 0.1,
   });
 
-  const railTop = new THREE.Mesh(new THREE.BoxGeometry(7.2, 0.06, 0.08), railMat);
-  railTop.position.set(0, 1.05, -2.55);
-  const glassPanel = new THREE.Mesh(new THREE.BoxGeometry(7.2, 0.95, 0.03), glassMat);
-  glassPanel.position.set(0, 0.52, -2.55);
-  grp.add(railTop, glassPanel);
+  // 4-sided perimeter glass & metal railing matching exact Cannon boundaries
+  const addRailingSegment = (
+    x: number,
+    z: number,
+    len: number,
+    rotY: number
+  ) => {
+    const rGrp = new THREE.Group();
+    rGrp.position.set(x, 0, z);
+    rGrp.rotation.y = rotY;
+    const top = new THREE.Mesh(new THREE.BoxGeometry(len, 0.06, 0.08), railMat);
+    top.position.set(0, 1.05, 0);
+    const glass = new THREE.Mesh(new THREE.BoxGeometry(len, 0.95, 0.03), glassMat);
+    glass.position.set(0, 0.52, 0);
+    rGrp.add(top, glass);
+    grp.add(rGrp);
+  };
+
+  addRailingSegment(0, -2.52, 6.4, 0);
+  addRailingSegment(0, 2.86, 6.4, 0);
+  addRailingSegment(-3.18, 0.17, 5.42, Math.PI / 2);
+  addRailingSegment(3.18, 0.17, 5.42, Math.PI / 2);
 
   const rattanMat = new THREE.MeshStandardMaterial({ color: '#6b4c35', roughness: 0.8 });
   const cushionMat = new THREE.MeshStandardMaterial({ color: '#f1f5f9', roughness: 0.85 });

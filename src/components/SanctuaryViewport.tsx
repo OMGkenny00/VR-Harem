@@ -18,8 +18,9 @@ import {
   setAvatarCelShaded,
 } from '../engine/modelStorage';
 import {
+  GrabPartKey,
+  HandPushProbe,
   PhysicsCharacterInstance,
-  RagdollPartKey,
   SanctuaryPhysicsWorld,
 } from '../engine/physicsRagdoll';
 import {
@@ -39,14 +40,25 @@ import {
   XrSupportStatus,
 } from '../types/sanctuary';
 
+export type StartVrSessionResult =
+  | 'started'
+  | 'needs_gesture'
+  | 'unsupported'
+  | 'failed';
+
 export interface SanctuaryViewportHandle {
-  startVrSession: (mode: 'vr' | 'ar' | 'desktop_sim') => Promise<void>;
+  startVrSession: (
+    mode: 'vr' | 'ar' | 'desktop_sim'
+  ) => Promise<StartVrSessionResult>;
   exitSession: () => Promise<void>;
   spawnModelById: (modelId: string) => Promise<void>;
-  prewarmModel: (
-    modelId: string,
-    onProgress?: (msg: string, pct?: number) => void
-  ) => Promise<void>;
+  prepareForStart: (
+    mode: 'vr' | 'ar' | 'desktop_sim',
+    modelIds: string[],
+    onProgress?: (msg: string, pct?: number) => void,
+    onModelReady?: (modelId: string) => void,
+    shouldCancel?: () => boolean
+  ) => Promise<boolean>;
 }
 
 interface SanctuaryViewportProps {
@@ -71,6 +83,8 @@ const _ctrlQuat = new THREE.Quaternion();
 const _rotDelta = new THREE.Quaternion();
 const _rotAxis = new THREE.Vector3();
 const _desktopGrabQuat = new THREE.Quaternion();
+const _probePlane = new THREE.Plane();
+const _probePlanePt = new THREE.Vector3();
 
 function createSoftHighlightTexture(): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
@@ -123,6 +137,8 @@ export const SanctuaryViewport = forwardRef<
     roomBundle: RoomEnvironmentBundle;
     physics: SanctuaryPhysicsWorld;
     instances: PhysicsCharacterInstance[];
+    colliderMeshesCache: THREE.Object3D[];
+    rebuildColliderMeshesCache: () => void;
     selectedInstanceId: string | null;
     vrMenu: VrLeftHandMenu;
     leftController: THREE.Group | null;
@@ -131,6 +147,13 @@ export const SanctuaryViewport = forwardRef<
     boundedRefSpace: XRBoundedReferenceSpace | null;
     xrMode: 'none' | 'vr' | 'ar' | 'desktop_sim';
     isSpawning: boolean;
+    isStartingSession: boolean;
+    isSoftwareGl: boolean;
+    envInitialized: boolean;
+    compiledModeKey: string | null;
+    ensureSceneEnvironment: () => void;
+    kickSoftwareLoop: () => void;
+    cleanupSessionState: () => void;
     spawningStatus: string | null;
     refreshVrMenu: () => void;
   } | null>(null);
@@ -138,7 +161,6 @@ export const SanctuaryViewport = forwardRef<
   useEffect(() => {
     const eng = engineRef.current;
     if (!eng) return;
-    eng.physics.setGravityEnabled(props.room.gravityEnabled, eng.instances);
     eng.physics.setGrabBehavior(props.room.grabBehavior);
     eng.instances.forEach((inst) => {
       setAvatarCelShaded(inst.visualRoot, props.room.celShaded);
@@ -156,41 +178,46 @@ export const SanctuaryViewport = forwardRef<
     );
     eng.renderer.shadowMap.needsUpdate = true;
     eng.refreshVrMenu();
+    if (eng.xrMode === 'none') {
+      eng.renderer.render(eng.scene, eng.camera);
+    }
   }, [props.library, props.room]);
 
   const prewarmModelInternal = async (
     modelId: string,
+    isAr: boolean,
     onProgress?: (msg: string, pct?: number) => void
   ) => {
     const eng = engineRef.current;
     if (!eng) return;
     const asset = await preloadModelById(modelId, onProgress);
 
-    onProgress?.('Uploading textures to GPU...', 88);
-    // 1) Upload decoded textures to WebGL VRAM on Start Menu
+    onProgress?.('Uploading textures to GPU...', 86);
+    // 1) Upload decoded textures to WebGL VRAM using time-sliced yields (no 4ms timer stalls)
+    let lastSlice = performance.now();
     for (let i = 0; i < asset.textures.length; i++) {
       eng.renderer.initTexture(asset.textures[i]);
-      if (i % 4 === 3) {
+      if (performance.now() - lastSlice >= 14) {
         await new Promise((r) => setTimeout(r, 0));
+        lastSlice = performance.now();
       }
     }
 
-    // 2) Pre-compile shaders for BOTH VR (with fog) and MR (no fog)
-    if (typeof eng.renderer.compileAsync === 'function') {
-      await eng.renderer
-        .compileAsync(asset.sceneRoot, eng.camera, eng.scene)
-        .catch(() => {});
+    // 2) Pre-compile shaders ONCE for the selected session mode (VR with fog OR MR without fog)
+    onProgress?.('Compiling shaders...', 94);
+    if (typeof eng.renderer.compileAsync === 'function' && !eng.isSoftwareGl) {
       const savedFog = eng.scene.fog;
-      eng.scene.fog = null;
+      if (isAr) {
+        eng.scene.fog = null;
+      }
       await eng.renderer
         .compileAsync(asset.sceneRoot, eng.camera, eng.scene)
         .catch(() => {});
       eng.scene.fog = savedFog;
     }
 
-    // 3) Render 1 tiny offscreen warmup frame while on Start Menu so WebGL2 allocates
-    //    all VBOs, Skeleton boneTextures, and MorphTarget DataArrayTextures BEFORE VR!
-    if (eng.xrMode === 'none') {
+    // 3) Render 1 tiny offscreen warmup frame so WebGL2 allocates VBOs & DataArrayTextures BEFORE XR
+    if (!eng.isSoftwareGl && eng.xrMode === 'none') {
       const warmupRt = new THREE.WebGLRenderTarget(32, 32);
       const prevTarget = eng.renderer.getRenderTarget();
       const prevParent = asset.sceneRoot.parent;
@@ -212,7 +239,7 @@ export const SanctuaryViewport = forwardRef<
         eng.renderer.setRenderTarget(warmupRt);
         eng.renderer.render(eng.scene, eng.camera);
       } catch {
-        // Ignore if software WebGL skips
+        // Ignore if WebGL context busy
       } finally {
         eng.renderer.setRenderTarget(prevTarget);
         eng.scene.remove(asset.sceneRoot);
@@ -225,13 +252,14 @@ export const SanctuaryViewport = forwardRef<
         warmupRt.dispose();
       }
     }
-    onProgress?.('Ready for VR', 100);
+    onProgress?.('Ready', 100);
   };
 
   const spawnModelInternal = async (modelId: string) => {
     const eng = engineRef.current;
     if (!eng || eng.isSpawning) return;
     eng.isSpawning = true;
+    let spawnedInst: PhysicsCharacterInstance | null = null;
     try {
       const record = await getStoredModel(modelId);
       if (!record) {
@@ -252,12 +280,21 @@ export const SanctuaryViewport = forwardRef<
       const activeTheme =
         eng.xrMode === 'ar' ? 'passthrough' : propsRef.current.room.theme;
 
-      let desiredPos = new THREE.Vector3(0, 0.35, -0.55);
+      const desktopSlot = eng.instances.length % 3;
+      const desktopOffsetX = desktopSlot === 0 ? 0 : desktopSlot === 1 ? -0.55 : 0.55;
+      let desiredPos = new THREE.Vector3(desktopOffsetX, 0.25, 0.45);
       if (eng.xrMode === 'vr' || eng.xrMode === 'ar') {
         const xrCam = eng.renderer.xr.getCamera();
-        xrCam.updateMatrixWorld(true);
-        xrCam.getWorldPosition(_camWorldPos);
-        xrCam.getWorldDirection(_forwardVec);
+        eng.cameraRig.updateMatrixWorld(true);
+        if (xrCam.cameras && xrCam.cameras.length > 0) {
+          _tempMatrix.multiplyMatrices(eng.cameraRig.matrixWorld, xrCam.matrix);
+          _camWorldPos.setFromMatrixPosition(_tempMatrix);
+          _forwardVec.set(0, 0, -1).transformDirection(_tempMatrix);
+        } else {
+          eng.camera.updateMatrixWorld(true);
+          eng.camera.getWorldPosition(_camWorldPos);
+          eng.camera.getWorldDirection(_forwardVec);
+        }
         desiredPos = eng.physics.findSafeSpawnInFrontOfUser(
           _camWorldPos,
           _forwardVec,
@@ -274,14 +311,13 @@ export const SanctuaryViewport = forwardRef<
         activeTheme,
         eng.scene
       );
+      spawnedInst = inst;
       setAvatarCelShaded(inst.visualRoot, propsRef.current.room.celShaded);
 
-      // Hide until async stereo shader compilation completes so XR loop never freezes!
+      // Hide until async stereo shader compilation completes so XR loop never freezes or ticks incomplete state!
       inst.visualRoot.visible = false;
-      eng.instances.push(inst);
-      eng.selectedInstanceId = inst.instanceId;
 
-      if (typeof eng.renderer.compileAsync === 'function') {
+      if (typeof eng.renderer.compileAsync === 'function' && !eng.isSoftwareGl) {
         const activeCam = eng.renderer.xr.isPresenting
           ? eng.renderer.xr.getCamera()
           : eng.camera;
@@ -291,7 +327,22 @@ export const SanctuaryViewport = forwardRef<
       }
       await new Promise((r) => setTimeout(r, 16));
       inst.visualRoot.visible = true;
-    } catch {
+      eng.instances.push(inst);
+      eng.rebuildColliderMeshesCache();
+      eng.selectedInstanceId = inst.instanceId;
+      spawnedInst = null;
+    } catch (err) {
+      console.error('Failed to spawn character:', err);
+      if (spawnedInst && engineRef.current) {
+        try {
+          engineRef.current.physics.removeCharacter(
+            spawnedInst,
+            engineRef.current.scene
+          );
+        } catch {
+          // Ignore partial cleanup errors
+        }
+      }
       propsRef.current.onErrorNotice(
         'Failed to load model. Ensure it is a valid VRM, GLB, FBX, or .unitypackage.'
       );
@@ -306,45 +357,140 @@ export const SanctuaryViewport = forwardRef<
 
   useImperativeHandle(ref, () => ({
     spawnModelById: spawnModelInternal,
-    prewarmModel: prewarmModelInternal,
-    startVrSession: async (mode: 'vr' | 'ar' | 'desktop_sim') => {
+    prepareForStart: async (
+      mode: 'vr' | 'ar' | 'desktop_sim',
+      modelIds: string[],
+      onProgress?: (msg: string, pct?: number) => void,
+      onModelReady?: (modelId: string) => void,
+      shouldCancel?: () => boolean
+    ): Promise<boolean> => {
       const eng = engineRef.current;
-      if (!eng) return;
+      if (!eng) return false;
+      const isAr = mode === 'ar';
 
-      if (mode === 'desktop_sim') {
-        eng.xrMode = 'desktop_sim';
-        eng.camera.add(eng.vrMenu.group);
-        eng.vrMenu.group.position.set(-0.34, -0.06, -0.68);
-        eng.vrMenu.group.rotation.set(-0.08, 0.28, 0);
-        eng.vrMenu.group.visible = true;
-        eng.refreshVrMenu();
-        propsRef.current.onXrStatusChange({
-          vrSupported: false,
-          arSupported: false,
-          checked: true,
-          activeMode: 'desktop_sim',
-        });
-        return;
+      onProgress?.('Initializing 3D environment & lighting...', 10);
+      eng.ensureSceneEnvironment();
+      if (shouldCancel?.()) return false;
+
+      if (!isAr) {
+        eng.physics.rebuildEnvironmentColliders(propsRef.current.room.theme);
+      }
+      applyRoomThemeAndLighting(
+        eng.roomBundle,
+        eng.scene,
+        eng.renderer,
+        propsRef.current.room.theme,
+        propsRef.current.room.lighting,
+        isAr
+      );
+      eng.renderer.shadowMap.needsUpdate = true;
+
+      const modeKey = `${isAr ? 'ar' : 'vr'}_${propsRef.current.room.theme}`;
+      if (!eng.isSoftwareGl && eng.compiledModeKey !== modeKey) {
+        onProgress?.('Compiling environment shaders...', 22);
+        if (typeof eng.renderer.compileAsync === 'function') {
+          await eng.renderer
+            .compileAsync(eng.scene, eng.camera)
+            .catch(() => {});
+        } else {
+          eng.renderer.compile(eng.scene, eng.camera);
+        }
+        eng.compiledModeKey = modeKey;
+      }
+      if (shouldCancel?.()) return false;
+
+      if (modelIds.length === 0) {
+        onProgress?.('Sanctuary ready', 100);
+        return true;
       }
 
-      if (!navigator.xr) {
-        propsRef.current.onErrorNotice(
-          'WebXR is not available in this browser. Open on Meta Quest 3 Browser or use VR Preview.'
-        );
-        return;
+      for (let i = 0; i < modelIds.length; i++) {
+        if (shouldCancel?.()) return false;
+        const id = modelIds[i];
+        const summary = propsRef.current.library.find((m) => m.id === id);
+        const label = summary?.name ?? `Avatar ${i + 1}`;
+        const basePct = 25 + Math.round((i / modelIds.length) * 73);
+        const spanPct = Math.round(73 / modelIds.length);
+        try {
+          await prewarmModelInternal(id, isAr, (msg, pct) => {
+            if (shouldCancel?.()) return;
+            const mapped =
+              pct !== undefined
+                ? Math.min(99, basePct + Math.round((pct / 100) * spanPct))
+                : basePct;
+            onProgress?.(`${label}: ${msg}`, mapped);
+          });
+          if (!shouldCancel?.()) {
+            onModelReady?.(id);
+          }
+        } catch {
+          // Skip broken single entry without blocking session launch
+        }
       }
 
-      const sessionType: XRSessionMode =
-        mode === 'ar' ? 'immersive-ar' : 'immersive-vr';
+      if (shouldCancel?.()) return false;
+      onProgress?.('All avatars ready!', 100);
+      return true;
+    },
+    startVrSession: async (
+      mode: 'vr' | 'ar' | 'desktop_sim'
+    ): Promise<StartVrSessionResult> => {
+      const eng = engineRef.current;
+      if (!eng || eng.isStartingSession) return 'failed';
+      eng.isStartingSession = true;
+
       try {
-        const supported = await navigator.xr.isSessionSupported(sessionType);
+        eng.ensureSceneEnvironment();
+
+        if (mode === 'desktop_sim') {
+          eng.xrMode = 'desktop_sim';
+          eng.camera.add(eng.vrMenu.group);
+          eng.vrMenu.group.position.set(-0.34, -0.06, -0.68);
+          eng.vrMenu.group.rotation.set(-0.08, 0.28, 0);
+          eng.vrMenu.group.visible = true;
+          eng.physics.rebuildEnvironmentColliders(propsRef.current.room.theme);
+          applyRoomThemeAndLighting(
+            eng.roomBundle,
+            eng.scene,
+            eng.renderer,
+            propsRef.current.room.theme,
+            propsRef.current.room.lighting,
+            false
+          );
+          eng.renderer.shadowMap.needsUpdate = true;
+          eng.refreshVrMenu();
+          eng.kickSoftwareLoop();
+          propsRef.current.onXrStatusChange({
+            vrSupported: false,
+            arSupported: false,
+            checked: true,
+            activeMode: 'desktop_sim',
+          });
+          return 'started';
+        }
+
+        if (!navigator.xr) {
+          propsRef.current.onErrorNotice(
+            'WebXR is not available in this browser. Open on Meta Quest 3 Browser or use VR Preview.'
+          );
+          return 'unsupported';
+        }
+
+        const sessionType: XRSessionMode =
+          mode === 'ar' ? 'immersive-ar' : 'immersive-vr';
+        let supported = false;
+        try {
+          supported = await navigator.xr.isSessionSupported(sessionType);
+        } catch {
+          supported = false;
+        }
         if (!supported) {
           propsRef.current.onErrorNotice(
             mode === 'ar'
               ? 'Mixed Reality requires a Quest 3 / passthrough WebXR browser.'
               : 'VR mode requires a WebXR headset browser such as Meta Quest 3.'
           );
-          return;
+          return 'unsupported';
         }
 
         const sessionInit: XRSessionInit = {
@@ -357,10 +503,18 @@ export const SanctuaryViewport = forwardRef<
             'hit-test',
           ],
         };
-        const session = await navigator.xr.requestSession(
-          sessionType,
-          sessionInit
-        );
+
+        let session: XRSession;
+        try {
+          session = await navigator.xr.requestSession(sessionType, sessionInit);
+        } catch (err) {
+          const errName = (err as { name?: string } | null)?.name ?? '';
+          if (errName === 'NotAllowedError' || errName === 'SecurityError') {
+            return 'needs_gesture';
+          }
+          throw err;
+        }
+
         eng.xrSession = session;
         eng.xrMode = mode;
         eng.cameraRig.position.set(0, 0, 0);
@@ -389,6 +543,7 @@ export const SanctuaryViewport = forwardRef<
         if (mode === 'ar') {
           eng.physics.rebuildEnvironmentColliders('passthrough');
         } else {
+          eng.physics.clearXrRoomColliders(eng.scene);
           eng.physics.rebuildEnvironmentColliders(propsRef.current.room.theme);
         }
 
@@ -405,6 +560,7 @@ export const SanctuaryViewport = forwardRef<
           mode === 'ar'
         );
         eng.renderer.shadowMap.needsUpdate = true;
+        eng.kickSoftwareLoop();
 
         propsRef.current.onXrStatusChange({
           vrSupported: true,
@@ -420,6 +576,7 @@ export const SanctuaryViewport = forwardRef<
           eng.cameraRig.position.set(0, 0, 0);
           eng.cameraRig.rotation.set(0, 0, 0);
           eng.vrMenu.group.visible = false;
+          eng.cleanupSessionState();
           eng.physics.clearXrRoomColliders(eng.scene);
           eng.physics.rebuildEnvironmentColliders(propsRef.current.room.theme);
           applyRoomThemeAndLighting(
@@ -438,10 +595,14 @@ export const SanctuaryViewport = forwardRef<
             activeMode: 'none',
           });
         });
+        return 'started';
       } catch {
         propsRef.current.onErrorNotice(
           'Could not start WebXR session. Check headset connection and permissions.'
         );
+        return 'failed';
+      } finally {
+        eng.isStartingSession = false;
       }
     },
     exitSession: async () => {
@@ -452,6 +613,8 @@ export const SanctuaryViewport = forwardRef<
       } else if (eng.xrMode === 'desktop_sim') {
         eng.xrMode = 'none';
         eng.vrMenu.group.visible = false;
+        eng.cleanupSessionState();
+        eng.renderer.render(eng.scene, eng.camera);
         propsRef.current.onXrStatusChange({
           vrSupported: false,
           arSupported: false,
@@ -479,7 +642,9 @@ export const SanctuaryViewport = forwardRef<
     renderer.setPixelRatio(
       isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5)
     );
-    renderer.setSize(container.clientWidth, container.clientHeight);
+    const initWidth = Math.max(1, container.clientWidth);
+    const initHeight = Math.max(1, container.clientHeight);
+    renderer.setSize(initWidth, initHeight);
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.shadowMap.autoUpdate = !isSoftwareGl;
@@ -504,16 +669,25 @@ export const SanctuaryViewport = forwardRef<
     );
 
     const scene = new THREE.Scene();
-    const pmremGenerator = new THREE.PMREMGenerator(renderer);
-    const roomEnv = new RoomEnvironment();
-    const envTarget = pmremGenerator.fromScene(roomEnv, 0.04);
-    scene.environment = envTarget.texture;
-    roomEnv.dispose();
-    pmremGenerator.dispose();
+    let envTarget: THREE.WebGLRenderTarget | null = null;
+    const ensureSceneEnvironment = () => {
+      if (engineRef.current?.envInitialized) return;
+      if (!envTarget) {
+        const pmremGenerator = new THREE.PMREMGenerator(renderer);
+        const roomEnv = new RoomEnvironment();
+        envTarget = pmremGenerator.fromScene(roomEnv, 0.04);
+        scene.environment = envTarget.texture;
+        roomEnv.dispose();
+        pmremGenerator.dispose();
+      }
+      if (engineRef.current) {
+        engineRef.current.envInitialized = true;
+      }
+    };
 
     const camera = new THREE.PerspectiveCamera(
       55,
-      container.clientWidth / container.clientHeight,
+      initWidth / initHeight,
       0.06,
       60
     );
@@ -533,6 +707,17 @@ export const SanctuaryViewport = forwardRef<
     const roomBundle = createRoomsAndLighting(scene, isSoftwareGl, maxAnisotropy);
     const physics = new SanctuaryPhysicsWorld();
     const instances: PhysicsCharacterInstance[] = [];
+    const colliderMeshesCache: THREE.Object3D[] = [];
+    const rebuildColliderMeshesCache = () => {
+      colliderMeshesCache.length = 0;
+      for (let i = 0; i < instances.length; i++) {
+        const vals = Object.values(instances[i].proxies);
+        for (let j = 0; j < vals.length; j++) {
+          colliderMeshesCache.push(vals[j]);
+        }
+        colliderMeshesCache.push(instances[i].moveRingDisc);
+      }
+    };
 
     const getSpawnedSummaries = (): SpawnedCharacterInfo[] =>
       instances.map((inst) => ({
@@ -542,6 +727,9 @@ export const SanctuaryViewport = forwardRef<
         mode: inst.mode,
         scale: inst.scale,
         pinnedCount: inst.pinnedParts.size,
+        lookAtPlayer: inst.lookAtPlayer,
+        thrustEnabled: inst.thrustEnabled,
+        thrustSpeed: inst.thrustSpeed,
         toggles: inst.toggles,
       }));
 
@@ -591,6 +779,7 @@ export const SanctuaryViewport = forwardRef<
         if (idx >= 0) {
           const [removed] = eng.instances.splice(idx, 1);
           eng.physics.removeCharacter(removed, eng.scene);
+          rebuildColliderMeshesCache();
           if (eng.selectedInstanceId === instanceId) {
             eng.selectedInstanceId = eng.instances[0]?.instanceId ?? null;
           }
@@ -676,6 +865,30 @@ export const SanctuaryViewport = forwardRef<
         eng.physics.setCharacterScale(inst, inst.scale + delta);
         refreshVrMenu();
       },
+      onRotateCharacter: (instanceId, yawDelta, pitchDelta, rollDelta) => {
+        const eng = engineRef.current;
+        if (!eng) return;
+        const inst = eng.instances.find((i) => i.instanceId === instanceId);
+        if (!inst) return;
+        eng.physics.rotateCharacter(inst, yawDelta, pitchDelta, rollDelta);
+        refreshVrMenu();
+      },
+      onToggleThrust: (instanceId) => {
+        const eng = engineRef.current;
+        if (!eng) return;
+        const inst = eng.instances.find((i) => i.instanceId === instanceId);
+        if (!inst) return;
+        eng.physics.setThrustEnabled(inst, !inst.thrustEnabled);
+        refreshVrMenu();
+      },
+      onAdjustThrustSpeed: (instanceId, delta) => {
+        const eng = engineRef.current;
+        if (!eng) return;
+        const inst = eng.instances.find((i) => i.instanceId === instanceId);
+        if (!inst) return;
+        eng.physics.adjustThrustSpeed(inst, delta);
+        refreshVrMenu();
+      },
       onDropAboveFloor: (instanceId) => {
         const eng = engineRef.current;
         if (!eng) return;
@@ -687,16 +900,16 @@ export const SanctuaryViewport = forwardRef<
         );
         refreshVrMenu();
       },
-      onToggleGravity: () => {
-        propsRef.current.onRoomChange((prev) => ({
-          ...prev,
-          gravityEnabled: !prev.gravityEnabled,
-        }));
-      },
       onToggleGrabBehavior: () => {
         propsRef.current.onRoomChange((prev) => ({
           ...prev,
           grabBehavior: prev.grabBehavior === 'physics' ? 'pin' : 'physics',
+        }));
+      },
+      onToggleGrabReach: () => {
+        propsRef.current.onRoomChange((prev) => ({
+          ...prev,
+          grabReach: prev.grabReach === 'far' ? 'close' : 'far',
         }));
       },
       onUnpinInstance: (instanceId: string) => {
@@ -715,6 +928,14 @@ export const SanctuaryViewport = forwardRef<
         eng.physics.resetPose(inst);
         refreshVrMenu();
       },
+      onToggleLookAtPlayer: (instanceId: string) => {
+        const eng = engineRef.current;
+        if (!eng) return;
+        const inst = eng.instances.find((i) => i.instanceId === instanceId);
+        if (!inst) return;
+        eng.physics.setLookAtPlayer(inst, !inst.lookAtPlayer);
+        refreshVrMenu();
+      },
       onToggleCelShaded: () => {
         propsRef.current.onRoomChange((prev) => ({
           ...prev,
@@ -731,6 +952,7 @@ export const SanctuaryViewport = forwardRef<
         } else if (eng && eng.xrMode === 'desktop_sim') {
           eng.xrMode = 'none';
           eng.vrMenu.group.visible = false;
+          eng.cleanupSessionState();
           propsRef.current.onXrStatusChange({
             vrSupported: false,
             arSupported: false,
@@ -776,31 +998,27 @@ export const SanctuaryViewport = forwardRef<
     const controllerGrabState = new Map<
       number,
       {
-        button: 'select' | 'squeeze';
+        button: 'squeeze';
         mode: 'hand' | 'ray';
         dist: number;
         localOffset: THREE.Vector3;
         instance: PhysicsCharacterInstance;
-        partKey: RagdollPartKey;
+        partKey: GrabPartKey;
       }
     >();
     const menuDragControllers = new Set<number>();
+    const connectedControllers = new Set<number>();
+    const prevCtrlPos = [new THREE.Vector3(), new THREE.Vector3()];
+    const hasPrevCtrlPos = [false, false];
+    const ctrlVel = [new THREE.Vector3(), new THREE.Vector3()];
+    const handProbes: HandPushProbe[] = [];
     let leftCtrlObj: THREE.Group | null = null;
     let rightCtrlObj: THREE.Group | null = null;
 
-    const getColliderMeshes = (): THREE.Object3D[] => {
-      const list: THREE.Object3D[] = [];
-      instances.forEach((inst) => {
-        Object.values(inst.proxies).forEach((m) => list.push(m));
-      });
-      return list;
-    };
+    const getColliderMeshes = (): THREE.Object3D[] => colliderMeshesCache;
 
-    const handleControllerGrabOrClick = (
-      ctrlIdx: number,
-      ctrl: THREE.Group,
-      button: 'select' | 'squeeze'
-    ) => {
+    const handleControllerMenuClick = (ctrlIdx: number, ctrl: THREE.Group) => {
+      if (!vrMenu.group.visible) return;
       _tempMatrix.identity().extractRotation(ctrl.matrixWorld);
       _rayOrigin.setFromMatrixPosition(ctrl.matrixWorld);
       _rayDir.set(0, 0, -1).applyMatrix4(_tempMatrix);
@@ -808,22 +1026,28 @@ export const SanctuaryViewport = forwardRef<
       _hoverRay.near = 0.03;
       _hoverRay.far = 12;
 
-      if (vrMenu.group.visible) {
-        const panelHits = _hoverRay.intersectObject(vrMenu.mesh, false);
-        if (panelHits.length > 0 && panelHits[0].uv) {
-          if (vrMenu.handleUvClick(panelHits[0].uv)) {
-            menuDragControllers.add(ctrlIdx);
-          }
-          return;
+      const panelHits = _hoverRay.intersectObject(vrMenu.mesh, false);
+      if (panelHits.length > 0 && panelHits[0].uv) {
+        if (vrMenu.handleUvClick(panelHits[0].uv)) {
+          menuDragControllers.add(ctrlIdx);
         }
       }
+    };
+
+    const handleControllerGripGrab = (ctrlIdx: number, ctrl: THREE.Group) => {
+      _tempMatrix.identity().extractRotation(ctrl.matrixWorld);
+      _rayOrigin.setFromMatrixPosition(ctrl.matrixWorld);
+      _rayDir.set(0, 0, -1).applyMatrix4(_tempMatrix);
+      _hoverRay.set(_rayOrigin, _rayDir);
+      _hoverRay.near = 0.03;
+      _hoverRay.far = 12;
 
       ctrl.getWorldQuaternion(_ctrlQuat);
 
-      // 1) Direct Near-Hand Proximity Grab (0.22m surface distance around controller palm)
+      // 1) Direct Near-Hand Proximity Grab (0.24m surface distance around controller palm)
       const near = physics.findNearestGrabbable(
         _rayOrigin,
-        0.22,
+        0.24,
         instances,
         _hoverPos
       );
@@ -835,7 +1059,7 @@ export const SanctuaryViewport = forwardRef<
         const localOffset = _hoverPos.clone();
         ctrl.worldToLocal(localOffset);
         controllerGrabState.set(ctrlIdx, {
-          button,
+          button: 'squeeze',
           mode: 'hand',
           dist: near.distance,
           localOffset,
@@ -852,12 +1076,14 @@ export const SanctuaryViewport = forwardRef<
         return;
       }
 
-      // 2) Raycast Distant Grab
+      // 2) Raycast Distant Grab (only when Grab Reach is set to Far)
+      if (propsRef.current.room.grabReach !== 'far') return;
+
       const hits = _hoverRay.intersectObjects(getColliderMeshes(), false);
       if (hits.length > 0) {
         const hit = hits[0];
         const instId = hit.object.userData.instanceId as string;
-        const partKey = hit.object.userData.partKey as RagdollPartKey;
+        const partKey = hit.object.userData.partKey as GrabPartKey;
         const inst = instances.find((i) => i.instanceId === instId);
         if (inst) {
           if (engineRef.current) {
@@ -865,7 +1091,7 @@ export const SanctuaryViewport = forwardRef<
             refreshVrMenu();
           }
           controllerGrabState.set(ctrlIdx, {
-            button,
+            button: 'squeeze',
             mode: 'ray',
             dist: hit.distance,
             localOffset: new THREE.Vector3(),
@@ -887,12 +1113,15 @@ export const SanctuaryViewport = forwardRef<
       ctrlIdx: number,
       button: 'select' | 'squeeze'
     ) => {
-      if (menuDragControllers.has(ctrlIdx) && button === 'select') {
-        menuDragControllers.delete(ctrlIdx);
-        vrMenu.endDrag();
+      if (button === 'select') {
+        if (menuDragControllers.has(ctrlIdx)) {
+          menuDragControllers.delete(ctrlIdx);
+          vrMenu.endDrag();
+        }
+        return;
       }
       const existing = controllerGrabState.get(ctrlIdx);
-      if (!existing || existing.button !== button) return;
+      if (!existing) return;
       controllerGrabState.delete(ctrlIdx);
       physics.endGrab(`ctrl-${ctrlIdx}`);
       refreshVrMenu();
@@ -910,25 +1139,31 @@ export const SanctuaryViewport = forwardRef<
       ctrl.add(dot);
 
       ctrl.addEventListener('selectstart', () =>
-        handleControllerGrabOrClick(index, ctrl, 'select')
+        handleControllerMenuClick(index, ctrl)
       );
       ctrl.addEventListener('selectend', () =>
         releaseControllerGrab(index, 'select')
       );
       ctrl.addEventListener('squeezestart', () =>
-        handleControllerGrabOrClick(index, ctrl, 'squeeze')
+        handleControllerGripGrab(index, ctrl)
       );
       ctrl.addEventListener('squeezeend', () =>
         releaseControllerGrab(index, 'squeeze')
       );
 
       ctrl.addEventListener('connected', (ev) => {
+        connectedControllers.add(index);
+        hasPrevCtrlPos[index] = false;
         const data = (ev as unknown as { data?: { handedness?: string } }).data;
         if (data?.handedness === 'left') {
           leftCtrlObj = ctrl;
           if (engineRef.current) {
             engineRef.current.leftController = ctrl;
-            ctrl.add(vrMenu.group);
+            if (engineRef.current.xrMode === 'vr' || engineRef.current.xrMode === 'ar') {
+              ctrl.add(vrMenu.group);
+              vrMenu.group.position.set(0.03, 0.145, -0.055);
+              vrMenu.group.rotation.set(-0.58, 0.12, 0);
+            }
           }
         } else if (data?.handedness === 'right') {
           rightCtrlObj = ctrl;
@@ -936,6 +1171,11 @@ export const SanctuaryViewport = forwardRef<
             engineRef.current.rightController = ctrl;
           }
         }
+      });
+
+      ctrl.addEventListener('disconnected', () => {
+        connectedControllers.delete(index);
+        hasPrevCtrlPos[index] = false;
       });
 
       cameraRig.add(ctrl);
@@ -955,10 +1195,28 @@ export const SanctuaryViewport = forwardRef<
       propsRef.current.room.lighting,
       false
     );
+    renderer.render(scene, camera);
 
-    if (!isSoftwareGl) {
-      renderer.compile(scene, camera);
-    }
+    const cleanupSessionState = () => {
+      controllerGrabState.forEach((_v, idx) => {
+        physics.endGrab(`ctrl-${idx}`);
+      });
+      controllerGrabState.clear();
+      menuDragControllers.clear();
+      vrMenu.endDrag();
+      isDraggingMenuSlider = false;
+      if (isMouseGrabbing) {
+        isMouseGrabbing = false;
+        isMouseRotating = false;
+        desktopGrabInst = null;
+        physics.endGrab('mouse');
+      }
+      desktopHoverInst = null;
+      desktopHoverSprite.visible = false;
+      highlightSprites[0].visible = false;
+      highlightSprites[1].visible = false;
+      controls.enabled = true;
+    };
 
     engineRef.current = {
       renderer,
@@ -969,6 +1227,8 @@ export const SanctuaryViewport = forwardRef<
       roomBundle,
       physics,
       instances,
+      colliderMeshesCache,
+      rebuildColliderMeshesCache,
       selectedInstanceId: null,
       vrMenu,
       leftController: leftCtrlObj,
@@ -977,6 +1237,17 @@ export const SanctuaryViewport = forwardRef<
       boundedRefSpace: null,
       xrMode: 'none',
       isSpawning: false,
+      isStartingSession: false,
+      isSoftwareGl,
+      envInitialized: false,
+      compiledModeKey: null,
+      ensureSceneEnvironment,
+      kickSoftwareLoop: () => {
+        if (isSoftwareGl && frameTimerId === 0 && !disposed) {
+          softwareTick();
+        }
+      },
+      cleanupSessionState,
       spawningStatus: null,
       refreshVrMenu,
     };
@@ -1011,20 +1282,26 @@ export const SanctuaryViewport = forwardRef<
     let lastPointerY = 0;
     let isDraggingMenuSlider = false;
     let desktopGrabInst: PhysicsCharacterInstance | null = null;
-    let desktopGrabPart: RagdollPartKey = 'pelvis';
+    let desktopGrabPart: GrabPartKey = 'pelvis';
     let desktopHoverInst: PhysicsCharacterInstance | null = null;
-    let desktopHoverPart: RagdollPartKey = 'pelvis';
+    let desktopHoverPart: GrabPartKey = 'pelvis';
+    let altPushActive = false;
+    let altPushDepth = 1.45;
+    const altPushPos = new THREE.Vector3();
+    const prevAltPushPos = new THREE.Vector3();
+    let hasPrevAltPush = false;
+    const altPushVel = new THREE.Vector3();
     const _desktopGrabOrigin = new THREE.Vector3();
-    const _hoveredParts = new Map<PhysicsCharacterInstance, Set<RagdollPartKey>>();
-    const _grabbedParts = new Map<PhysicsCharacterInstance, Set<RagdollPartKey>>();
+    const _hoveredParts = new Map<PhysicsCharacterInstance, Set<GrabPartKey>>();
+    const _grabbedParts = new Map<PhysicsCharacterInstance, Set<GrabPartKey>>();
     const markPart = (
-      map: Map<PhysicsCharacterInstance, Set<RagdollPartKey>>,
+      map: Map<PhysicsCharacterInstance, Set<GrabPartKey>>,
       inst: PhysicsCharacterInstance,
-      part: RagdollPartKey
+      part: GrabPartKey
     ) => {
       let set = map.get(inst);
       if (!set) {
-        set = new Set<RagdollPartKey>();
+        set = new Set<GrabPartKey>();
         map.set(inst, set);
       }
       set.add(part);
@@ -1068,7 +1345,7 @@ export const SanctuaryViewport = forwardRef<
       if (hits.length > 0) {
         const hit = hits[0];
         const instId = hit.object.userData.instanceId as string;
-        const partKey = hit.object.userData.partKey as RagdollPartKey;
+        const partKey = hit.object.userData.partKey as GrabPartKey;
         const inst = instances.find((i) => i.instanceId === instId);
         if (inst) {
           eng.selectedInstanceId = instId;
@@ -1134,11 +1411,40 @@ export const SanctuaryViewport = forwardRef<
         return;
       }
 
+      if (e.altKey && !isMouseGrabbing && instances.length > 0) {
+        altPushActive = true;
+        const targetInst =
+          instances.find((it) => it.instanceId === eng.selectedInstanceId) ?? instances[0];
+        const hits = pointerRay.intersectObjects(getColliderMeshes(), false);
+        if (hits.length > 0) {
+          altPushDepth = hits[0].distance;
+          altPushPos.copy(hits[0].point);
+        } else {
+          camera.getWorldDirection(_forwardVec);
+          const refPos = targetInst.bodies.torso.position;
+          _probePlanePt.set(refPos.x, refPos.y, refPos.z);
+          _probePlane.setFromNormalAndCoplanarPoint(_forwardVec, _probePlanePt);
+          if (pointerRay.ray.intersectPlane(_probePlane, _grabTarget)) {
+            altPushPos.copy(_grabTarget);
+          } else {
+            altPushPos.copy(pointerRay.ray.origin).addScaledVector(pointerRay.ray.direction, altPushDepth);
+          }
+        }
+        desktopHoverInst = null;
+        desktopHoverSprite.position.copy(altPushPos);
+        desktopHoverSprite.material.color.set('#f59e0b');
+        desktopHoverSprite.scale.setScalar(0.11);
+        desktopHoverSprite.visible = true;
+        return;
+      }
+      altPushActive = false;
+      hasPrevAltPush = false;
+
       if (instances.length > 0) {
         const hits = pointerRay.intersectObjects(getColliderMeshes(), false);
         if (hits.length > 0) {
           const hitInstId = hits[0].object.userData.instanceId as string;
-          const hitPart = hits[0].object.userData.partKey as RagdollPartKey;
+          const hitPart = hits[0].object.userData.partKey as GrabPartKey;
           desktopHoverInst =
             instances.find((i) => i.instanceId === hitInstId) ?? null;
           desktopHoverPart = hitPart;
@@ -1220,9 +1526,15 @@ export const SanctuaryViewport = forwardRef<
 
     const onResize = () => {
       if (!container) return;
-      camera.aspect = container.clientWidth / container.clientHeight;
+      const w = Math.max(1, container.clientWidth);
+      const h = Math.max(1, container.clientHeight);
+      camera.aspect = w / h;
       camera.updateProjectionMatrix();
-      renderer.setSize(container.clientWidth, container.clientHeight);
+      renderer.setSize(w, h);
+      const eng = engineRef.current;
+      if (eng && eng.xrMode === 'none') {
+        renderer.render(scene, camera);
+      }
     };
     window.addEventListener('resize', onResize);
 
@@ -1233,13 +1545,20 @@ export const SanctuaryViewport = forwardRef<
 
     const renderFrame = (_time?: number, xrFrame?: XRFrame) => {
       if (disposed) return;
-      const delta = Math.min(clock.getDelta(), 0.05);
-      const elapsed = clock.getElapsedTime();
       const eng = engineRef.current;
       if (!eng) return;
 
-      // Sync Quest Room-Scale Guardian boundaries (VR + MR) AND MR planes/scene meshes
-      if ((eng.xrMode === 'vr' || eng.xrMode === 'ar') && xrFrame) {
+      // Pause 3D simulation & rendering while sitting on the Start Menu
+      if (eng.xrMode === 'none') {
+        clock.getDelta();
+        return;
+      }
+
+      const delta = Math.min(clock.getDelta(), 0.05);
+      const elapsed = clock.getElapsedTime();
+
+      // Sync Quest MR planes/meshes ONLY in Passthrough AR mode (never inject real-world walls into VR)
+      if (eng.xrMode === 'ar' && xrFrame) {
         const refSpace = renderer.xr.getReferenceSpace();
         physics.syncXrRoomColliders(
           xrFrame,
@@ -1256,7 +1575,11 @@ export const SanctuaryViewport = forwardRef<
 
       if (eng.xrSession) {
         let leftMenuBtnPressed = false;
+        let leftStickX = 0;
+        let leftStickY = 0;
+        let rightStickX = 0;
         let rightStickY = 0;
+
         for (const source of eng.xrSession.inputSources) {
           const gp = source.gamepad;
           if (!gp) continue;
@@ -1267,35 +1590,63 @@ export const SanctuaryViewport = forwardRef<
             const b6 = gp.buttons[6]?.pressed ?? false;
             if (b4 || b5 || b6) leftMenuBtnPressed = true;
 
-            if (eng.xrMode !== 'ar' && gp.axes.length >= 4) {
-              const ax = gp.axes[2];
-              const az = gp.axes[3];
-              if (Math.abs(ax) > 0.15 || Math.abs(az) > 0.15) {
-                const xrCam = renderer.xr.getCamera();
-                xrCam.getWorldDirection(_forwardVec);
-                _forwardVec.y = 0;
-                _forwardVec.normalize();
-                _rightVec
-                  .crossVectors(_forwardVec, THREE.Object3D.DEFAULT_UP)
-                  .normalize();
-                cameraRig.position.addScaledVector(
-                  _forwardVec,
-                  -az * delta * 1.8
-                );
-                cameraRig.position.addScaledVector(
-                  _rightVec,
-                  ax * delta * 1.8
-                );
-              }
+            if (gp.axes.length >= 4) {
+              leftStickX = gp.axes[2];
+              leftStickY = gp.axes[3];
             }
           } else if (source.handedness === 'right' && gp.axes.length >= 4) {
+            rightStickX = gp.axes[2];
             rightStickY = gp.axes[3];
-            if (eng.xrMode !== 'ar') {
-              const ax = gp.axes[2];
-              if (Math.abs(ax) > 0.45) {
-                cameraRig.rotation.y -= ax * delta * 1.6;
-              }
-            }
+          }
+        }
+
+        // Movement & turning around the space (Rotation is handled via VR panel buttons)
+        let hasRayGrab = false;
+        controllerGrabState.forEach((g) => {
+          if (g.mode === 'ray') hasRayGrab = true;
+        });
+
+        if (eng.xrMode !== 'ar') {
+          const xrCam = renderer.xr.getCamera();
+          xrCam.getWorldDirection(_forwardVec);
+          _forwardVec.y = 0;
+          if (_forwardVec.lengthSq() > 1e-5) _forwardVec.normalize();
+          _rightVec
+            .crossVectors(_forwardVec, THREE.Object3D.DEFAULT_UP)
+            .normalize();
+
+          if (Math.abs(leftStickX) > 0.15 || Math.abs(leftStickY) > 0.15) {
+            cameraRig.position.addScaledVector(
+              _forwardVec,
+              -leftStickY * delta * 1.85
+            );
+            cameraRig.position.addScaledVector(
+              _rightVec,
+              leftStickX * delta * 1.85
+            );
+          }
+
+          if (Math.abs(rightStickX) > 0.22) {
+            cameraRig.rotation.y -= rightStickX * delta * 1.85;
+          }
+          if (!hasRayGrab && Math.abs(rightStickY) > 0.18) {
+            cameraRig.position.addScaledVector(
+              _forwardVec,
+              -rightStickY * delta * 1.85
+            );
+          }
+
+          // Keep VR user inside virtual room boundaries
+          const rt = propsRef.current.room.theme;
+          if (rt === 'loft') {
+            cameraRig.position.x = THREE.MathUtils.clamp(cameraRig.position.x, -2.95, 2.95);
+            cameraRig.position.z = THREE.MathUtils.clamp(cameraRig.position.z, -2.15, 2.55);
+          } else if (rt === 'tatami') {
+            cameraRig.position.x = THREE.MathUtils.clamp(cameraRig.position.x, -2.55, 2.55);
+            cameraRig.position.z = THREE.MathUtils.clamp(cameraRig.position.z, -2.05, 2.45);
+          } else if (rt === 'terrace') {
+            cameraRig.position.x = THREE.MathUtils.clamp(cameraRig.position.x, -2.85, 2.85);
+            cameraRig.position.z = THREE.MathUtils.clamp(cameraRig.position.z, -2.2, 2.55);
           }
         }
 
@@ -1368,7 +1719,7 @@ export const SanctuaryViewport = forwardRef<
             _rayOrigin.setFromMatrixPosition(ctrl.matrixWorld);
             const near = physics.findNearestGrabbable(
               _rayOrigin,
-              0.22,
+              0.24,
               instances,
               _hoverPos
             );
@@ -1377,13 +1728,13 @@ export const SanctuaryViewport = forwardRef<
               sp.position.copy(_hoverPos);
               sp.material.color.set(pinMode ? '#c084fc' : '#38bdf8');
               sp.material.opacity = THREE.MathUtils.clamp(
-                1 - near.distance / 0.24,
+                1 - near.distance / 0.26,
                 0.28,
                 0.68
               );
               sp.scale.setScalar(pulse * 0.62);
               sp.visible = true;
-            } else {
+            } else if (propsRef.current.room.grabReach === 'far') {
               _tempMatrix.identity().extractRotation(ctrl.matrixWorld);
               _rayDir.set(0, 0, -1).applyMatrix4(_tempMatrix);
               _hoverRay.set(_rayOrigin, _rayDir);
@@ -1396,7 +1747,7 @@ export const SanctuaryViewport = forwardRef<
                 const hits = _hoverRay.intersectObjects(getColliderMeshes(), false);
                 if (hits.length > 0) {
                   const hitInstId = hits[0].object.userData.instanceId as string;
-                  const hitPart = hits[0].object.userData.partKey as RagdollPartKey;
+                  const hitPart = hits[0].object.userData.partKey as GrabPartKey;
                   const hInst = instances.find((i) => i.instanceId === hitInstId);
                   if (hInst) {
                     markPart(_hoveredParts, hInst, hitPart);
@@ -1412,6 +1763,8 @@ export const SanctuaryViewport = forwardRef<
               } else {
                 sp.visible = false;
               }
+            } else {
+              sp.visible = false;
             }
           } else {
             sp.visible = false;
@@ -1428,15 +1781,67 @@ export const SanctuaryViewport = forwardRef<
         controls.update();
       }
 
-      physics.updatePartHighlights(
-        instances,
-        _hoveredParts,
-        _grabbedParts,
-        pinMode,
-        Math.sin(elapsed * 5.2) * 0.5 + 0.5
-      );
-      physics.step(delta, elapsed, instances);
-      renderer.render(scene, camera);
+      try {
+        handProbes.length = 0;
+        const safeInvDt = delta > 0.001 ? 1 / delta : 0;
+        if (eng.xrSession) {
+          for (let idx = 0; idx < 2; idx++) {
+            if (!connectedControllers.has(idx) || controllerGrabState.has(idx)) {
+              hasPrevCtrlPos[idx] = false;
+              continue;
+            }
+            const ctrl = renderer.xr.getController(idx);
+            _rayOrigin.setFromMatrixPosition(ctrl.matrixWorld);
+            if (_rayOrigin.lengthSq() < 1e-6) continue;
+            if (hasPrevCtrlPos[idx] && safeInvDt > 0) {
+              ctrlVel[idx].subVectors(_rayOrigin, prevCtrlPos[idx]).multiplyScalar(safeInvDt);
+              if (ctrlVel[idx].lengthSq() > 64) ctrlVel[idx].normalize().multiplyScalar(8);
+            } else {
+              ctrlVel[idx].set(0, 0, 0);
+            }
+            prevCtrlPos[idx].copy(_rayOrigin);
+            hasPrevCtrlPos[idx] = true;
+            handProbes.push({
+              id: `ctrl-${idx}`,
+              pos: prevCtrlPos[idx],
+              vel: ctrlVel[idx],
+              radius: 0.078,
+            });
+          }
+        } else if (altPushActive && !isMouseGrabbing) {
+          if (hasPrevAltPush && safeInvDt > 0) {
+            altPushVel.subVectors(altPushPos, prevAltPushPos).multiplyScalar(safeInvDt);
+            if (altPushVel.lengthSq() > 64) altPushVel.normalize().multiplyScalar(8);
+          } else {
+            altPushVel.set(0, 0, 0);
+          }
+          prevAltPushPos.copy(altPushPos);
+          hasPrevAltPush = true;
+          handProbes.push({
+            id: 'mouse-push',
+            pos: altPushPos,
+            vel: altPushVel,
+            radius: 0.095,
+          });
+        }
+
+        physics.updatePartHighlights(
+          instances,
+          _hoveredParts,
+          _grabbedParts,
+          pinMode,
+          Math.sin(elapsed * 5.2) * 0.5 + 0.5
+        );
+        if (eng && (eng.xrMode === 'vr' || eng.xrMode === 'ar') && renderer.xr.isPresenting) {
+          renderer.xr.getCamera().getWorldPosition(_camWorldPos);
+        } else {
+          camera.getWorldPosition(_camWorldPos);
+        }
+        physics.step(delta, elapsed, instances, _camWorldPos, handProbes);
+        renderer.render(scene, camera);
+      } catch (err) {
+        console.error('Frame render/simulation error:', err);
+      }
     };
 
     const afterDraw = (cb: () => void) => {
@@ -1460,13 +1865,16 @@ export const SanctuaryViewport = forwardRef<
 
     const softwareTick = () => {
       if (disposed) return;
+      const eng = engineRef.current;
+      if (!eng || eng.xrMode === 'none') {
+        frameTimerId = 0;
+        return;
+      }
       renderFrame();
       afterDraw(softwareTick);
     };
 
-    if (isSoftwareGl) {
-      softwareTick();
-    } else {
+    if (!isSoftwareGl) {
       renderer.setAnimationLoop(renderFrame);
     }
 
@@ -1505,7 +1913,7 @@ export const SanctuaryViewport = forwardRef<
       rayGeo.dispose();
       rayMat.dispose();
       scene.environment = null;
-      envTarget.dispose();
+      (envTarget as THREE.WebGLRenderTarget | null)?.dispose();
       renderer.dispose();
       if (domEl.parentNode === container) {
         container.removeChild(domEl);
