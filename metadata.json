@@ -1,0 +1,6 @@
+{
+  "name": "Roommate Sanctuary VR",
+  "description": "Interactive 3D & WebXR Mixed Reality companion hangout sandbox for Meta Quest 3 and desktop browsers.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
